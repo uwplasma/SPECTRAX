@@ -204,6 +204,8 @@ most important keys. Keys absent from the file fall back to sensible defaults sp
 | `dtmin` | Smallest adaptive step; below it the solve stops with an error instead of stalling. No floor by default. A collapsing step usually signals an under-resolved run (Hermite cutoff or basis width); it is reported, not fixed. |
 | `max_steps` | Step budget (`1000000` by default); exhausting it is reported as `max_steps_reached`, distinct from `dt_min_reached`. |
 | `throw` | `True` (default) raises on a failed solve; `False` returns and reports it in `output["solver_result"]`; only saves with `output["valid_times"]` (the first `num_valid_times`) hold a solution. |
+| `truncation` | Velocity-space Hermite truncation: `"tensor"` (default, `Nn*Nm*Np` modes) or `"total_degree"` (packed `n + m + p <= max(Nn, Nm, Np) - 1`, equal order on active axes). |
+| `hypercollision` | Hypercollision operator: `"axis"` (default for `"tensor"`) or `"total_degree"` (isotropic shell damping, default for `"total_degree"`). |
 
 Many of these parameters can be arrays; for example `alpha_s` must contain three values per species (one
 for each velocity dimension) and can be used to represent anisotropic plasmas.

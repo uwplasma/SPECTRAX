@@ -8,11 +8,20 @@ except ModuleNotFoundError: import tomli as tomllib
 import diffrax
 import inspect
 from .midpoint_solver import ImplicitMidpoint
+from ._hermite_basis import (
+    _axis_hypercollision,
+    _build_total_degree_tables,
+    _validate_truncation,
+    total_degree_mode_count,
+)
 
 __all__ = ["load_parameters", "initialize_simulation_parameters"]
 
-@partial(jit, static_argnames=['Nx', 'Ny', 'Nz','Nn', 'Nm', 'Np', 'Ns', 'timesteps'])
-def initialize_simulation_parameters(user_parameters={}, Nx=33, Ny=1, Nz=1, Nn=50, Nm=1, Np=1, Ns=2, timesteps=500, dt=0.01):
+@partial(jit, static_argnames=['Nx', 'Ny', 'Nz', 'Nn', 'Nm', 'Np', 'Ns', 'timesteps', 'truncation', 'hypercollision'])
+def initialize_simulation_parameters(
+    user_parameters={}, Nx=33, Ny=1, Nz=1, Nn=50, Nm=1, Np=1, Ns=2,
+    timesteps=500, dt=0.01, truncation='tensor', hypercollision=None,
+):
     """
     Assemble the parameter dictionary used to run a Hermite-Fourier Vlasov-Maxwell
     simulation, starting from library defaults and overriding them with user input.
@@ -36,6 +45,11 @@ def initialize_simulation_parameters(user_parameters={}, Nx=33, Ny=1, Nz=1, Nn=5
         Number of time samples to store in the solution.
     dt : float, optional
         Initial guess for the integrator time step.
+    truncation : {'tensor', 'total_degree'}, optional
+        Velocity-space Hermite truncation (default ``'tensor'``).
+    hypercollision : {'axis', 'total_degree'} or None, optional
+        Hypercollision operator. Defaults to ``'axis'`` for ``'tensor'`` and
+        ``'total_degree'`` (isotropic shell damping) for ``'total_degree'``.
 
     Returns
     -------
@@ -84,9 +98,14 @@ def initialize_simulation_parameters(user_parameters={}, Nx=33, Ny=1, Nz=1, Nn=5
             0 - 1j * (1 / (2 * alpha_e[0] ** 3)) * dn2
     ])
     indices = jnp.array([0, default_parameters["nx"]])
-    Ck_0    = jnp.zeros((Ns * Nn * Nm * Np, Ny, Nx//2+1, Nz), dtype=jnp.complex128)
+    hc_mode = _validate_truncation(truncation, hypercollision, Nn, Nm, Np)
+    modes_per_species = (
+        total_degree_mode_count(Nn, Nm, Np) if truncation == 'total_degree' else Nn * Nm * Np
+    )
+    Ck_0    = jnp.zeros((Ns * modes_per_species, Ny, Nx//2+1, Nz), dtype=jnp.complex128)
     Ck_0    = Ck_0.at[0,  0, indices, 0].set(C10)
-    Ck_0    = Ck_0.at[Nn * Nm * Np, 0, indices, 0].set(C20)
+    if Ns >= 2:
+        Ck_0    = Ck_0.at[modes_per_species, 0, indices, 0].set(C20)
     
     default_parameters.update({
         "Ck_0": Ck_0, "Fk_0": Fk_0, "Ns": Ns,
@@ -121,12 +140,7 @@ def initialize_simulation_parameters(user_parameters={}, Nx=33, Ny=1, Nz=1, Nn=5
         p = jnp.arange(Np)[:, None, None]
         m = jnp.arange(Nm)[None, :, None]
         n = jnp.arange(Nn)[None, None, :]
-        def safe(N, i):
-            term = i * (i - 1) * (i - 2)
-            denom = (N - 1) * (N - 2) * (N - 3)
-            return jnp.where(N > 3, term / denom, 0.0)
-        col = safe(Nn, n) + safe(Nm, m) + safe(Np, p)
-        return col
+        return _axis_hypercollision(Nn, n) + _axis_hypercollision(Nm, m) + _axis_hypercollision(Np, p)
     
     def build_coeff_tables(Nn, Nm, Np):
         p = jnp.arange(Np)[None, :, None, None, None, None, None]
@@ -142,14 +156,27 @@ def initialize_simulation_parameters(user_parameters={}, Nx=33, Ny=1, Nz=1, Nn=5
 
         return sqrt_n_plus, sqrt_n_minus, sqrt_m_plus, sqrt_m_minus, sqrt_p_plus, sqrt_p_minus
     
-    sqrt_n_plus, sqrt_n_minus, sqrt_m_plus, sqrt_m_minus, sqrt_p_plus, sqrt_p_minus = build_coeff_tables(Nn, Nm, Np)
+    if truncation == "total_degree":
+        expected_rows = Ns * modes_per_species
+        if parameters["Ck_0"].shape[0] != expected_rows:
+            raise ValueError(
+                f"Expected packed Ck_0 with leading dimension Ns*M={expected_rows} "
+                f"for truncation='total_degree', got {parameters['Ck_0'].shape[0]}. "
+                "Use pack_total_degree() to pack a tensor-layout initial state."
+            )
+        hermite_tables = _build_total_degree_tables(Nn, Nm, Np, hc_mode)
+    else:
+        sn_p, sn_m, sm_p, sm_m, sp_p, sp_m = build_coeff_tables(Nn, Nm, Np)
+        hermite_tables = {
+            "collision_matrix": precompute_collisions(Nn, Nm, Np),
+            "sqrt_n_plus": sn_p, "sqrt_n_minus": sn_m,
+            "sqrt_m_plus": sm_p, "sqrt_m_minus": sm_m,
+            "sqrt_p_plus": sp_p, "sqrt_p_minus": sp_m,
+        }
 
     parameters.update({
-        "kx_grid": kx_grid, "ky_grid": ky_grid, "kz_grid": kz_grid, "k2_grid": k2_grid, 
-        "nabla": nabla, "collision_matrix": precompute_collisions(Nn, Nm, Np),
-        "sqrt_n_plus": sqrt_n_plus, "sqrt_n_minus": sqrt_n_minus,
-        "sqrt_m_plus": sqrt_m_plus, "sqrt_m_minus": sqrt_m_minus,
-        "sqrt_p_plus": sqrt_p_plus, "sqrt_p_minus": sqrt_p_minus,
+        "kx_grid": kx_grid, "ky_grid": ky_grid, "kz_grid": kz_grid, "k2_grid": k2_grid,
+        "nabla": nabla, **hermite_tables,
     })
 
     return parameters

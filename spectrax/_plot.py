@@ -6,6 +6,7 @@ This module is intentionally lightweight and expects the dictionary returned by
 
 import matplotlib.pyplot as plt
 import jax.numpy as jnp
+from ._hermite_basis import unpack_total_degree
 from ._inverse_transform import inverse_HF_transform
 from matplotlib.animation import FuncAnimation
 
@@ -27,6 +28,10 @@ def plot(output):
     Nx = output["Nx"]; Ny = output["Ny"]; Nz = output["Nz"]
     Nn = int(output["Nn"]); Nm = int(output["Nm"]); Np = int(output["Np"])
     dn1 = output["dn1"]; Ck = output["Ck"]; dCk = output["dCk"]
+    if "moment_indices" in output:
+        Ns = int(output["Ns"])
+        Ck = unpack_total_degree(Ck, Nn, Nm, Np, Ns)
+        dCk = unpack_total_degree(dCk, Nn, Nm, Np, Ns)
     t_max = output["t_max"]
     nx = output["nx"] if Nx > 1 else 0
     ny = output["ny"] if Ny > 1 else 0
