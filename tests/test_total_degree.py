@@ -297,3 +297,22 @@ def test_total_degree_matches_tensor_in_1v_and_handles_low_order_sentinel_moment
     )
     assert low["Ck"].shape == (2, 2 * 4, 1, 2, 1)
     assert jnp.all(jnp.isfinite(low["total_energy"]))
+
+
+@pytest.mark.parametrize("truncation", ["tensor", "total_degree"])
+def test_shared_length_one_species_scalars_broadcast(truncation):
+    """Length-1 qs and Omega_cs broadcast across Ns = 2 for both layouts."""
+    kw = dict(
+        Nx=5, Ny=1, Nz=1, Nn=3, Nm=3, Np=3, Ns=2,
+        timesteps=2, dt=0.01, adaptive_time_step=False, truncation=truncation,
+    )
+    shared = simulation(
+        {"t_max": 0.02, "nu": 0.0, "qs": jnp.array([-1.0]), "Omega_cs": jnp.array([1.0])},
+        **kw,
+    )
+    explicit = simulation(
+        {"t_max": 0.02, "nu": 0.0, "qs": jnp.array([-1.0, -1.0]), "Omega_cs": jnp.array([1.0, 1.0])},
+        **kw,
+    )
+    assert jnp.array_equal(shared["Ck"], explicit["Ck"])
+    assert jnp.array_equal(shared["Fk"], explicit["Fk"])

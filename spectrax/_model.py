@@ -112,14 +112,15 @@ def _hermite_fourier_rhs(
     """Shared Hermite-Fourier moment RHS parameterized by shift accessors."""
     nd_herm = Ck.ndim - 4  # 3 for tensor (p, m, n); 1 for packed (M,)
     s_shape = (Ns,) + (1,) * (nd_herm + 3)
+    s_idx = (slice(None),) + (None,) * (nd_herm + 3)
     F = F.reshape((6, 1) + (1,) * nd_herm + F.shape[-3:])
 
     alpha = alpha_s.reshape(Ns, 3)
     u = u_s.reshape(Ns, 3)
     a0, a1, a2 = (alpha[:, i].reshape(s_shape) for i in range(3))
     u0, u1, u2 = (u[:, i].reshape(s_shape) for i in range(3))
-    q = qs.reshape(s_shape)
-    Omega_c = Omega_cs.reshape(s_shape)
+    q = qs[s_idx]
+    Omega_c = Omega_cs[s_idx]
 
     C_aux_x = (sqrt_m_minus * sqrt_p_minus * (a2 / a1 - a1 / a2) * shift_C(dn=0, dm=-1, dp=-1) +
         sqrt_m_minus * sqrt_p_plus * (a2 / a1) * shift_C(dn=0, dm=-1, dp=1) -
