@@ -14,6 +14,7 @@ from spectrax import (
     load_parameters,
     pack_total_degree,
     plasma_current,
+    plot,
     simulation,
     total_degree_mode_count,
     unpack_total_degree,
@@ -316,3 +317,91 @@ def test_shared_length_one_species_scalars_broadcast(truncation):
     )
     assert jnp.array_equal(shared["Ck"], explicit["Ck"])
     assert jnp.array_equal(shared["Fk"], explicit["Fk"])
+
+
+@pytest.mark.parametrize("Nn,Nm,Np", [(4, 4, 1), (4, 4, 4)])
+def test_plot_total_degree_uses_unpacked_species_density(monkeypatch, Nn, Nm, Np):
+    """plot() must index unpacked dCk rather than packed output['dCk'] for 2V/3V total-degree outputs."""
+    import matplotlib.pyplot as plt
+
+    plt.switch_backend("Agg")
+
+    Ns = 2
+    Nx, Ny, Nz = 3, 2, 1
+    Nt = 3
+    M = total_degree_mode_count(Nn, Nm, Np)
+    assert M < Nn * Nm * Np
+
+    alpha_s = jnp.array([0.2, 0.25, 0.3, 0.4, 0.5, 0.6])
+    u_s = jnp.zeros(6)
+    nx, ny, nz = 1, 1, 0
+
+    # Fill packed dCk with distinct imaginary values across modes so that
+    # mis-indexing packed output["dCk"][:, Nn*Nm*Np, ...] (in-bounds wrong mode
+    # in 2V or clamped to the last mode Ns*M-1 in 3V) cannot match species 1.
+    bg = jnp.arange(1, Ns * M + 1, dtype=jnp.float64)[None, :, None, None, None]
+    dCk_packed = jnp.broadcast_to(1j * (10.0 + bg), (Nt, Ns * M, Ny, Nx // 2 + 1, Nz))
+
+    s0_signal = jnp.array([0.11, 0.22, 0.33])
+    s1_signal = jnp.array([1.7, 2.3, 3.1])
+    last_mode_signal = jnp.array([50.0, 60.0, 70.0])
+
+    dCk_packed = dCk_packed.at[:, 0, ny, nx, nz].set(1j * s0_signal)
+    dCk_packed = dCk_packed.at[:, M, ny, nx, nz].set(1j * s1_signal)
+    dCk_packed = dCk_packed.at[:, Ns * M - 1, ny, nx, nz].set(1j * last_mode_signal)
+
+    Ck_packed = dCk_packed.at[:, jnp.array([0, M]), 0, 0, 0].set(1.0)
+    dCk_unpacked = unpack_total_degree(dCk_packed, Nn, Nm, Np, Ns)
+
+    output = {
+        "time": jnp.linspace(0.0, 1.0, Nt),
+        "t_max": 1.0,
+        "k_norm": 0.5,
+        "u_s": u_s,
+        "alpha_s": alpha_s,
+        "nu": 0.1,
+        "Lx": 2.0,
+        "Ly": 2.0,
+        "Lz": 1.0,
+        "Nx": Nx,
+        "Ny": Ny,
+        "Nz": Nz,
+        "Nn": Nn,
+        "Nm": Nm,
+        "Np": Np,
+        "Ns": Ns,
+        "dn1": 0.01,
+        "nx": nx,
+        "ny": ny,
+        "nz": nz,
+        "Ck": Ck_packed,
+        "dCk": dCk_packed,
+        "moment_indices": jnp.zeros(6, dtype=jnp.int32),
+        "EM_energy": jnp.ones(Nt),
+        "kinetic_energy": jnp.ones(Nt) * 2.0,
+        "kinetic_energy_species1": jnp.ones(Nt),
+        "kinetic_energy_species2": jnp.ones(Nt),
+        "total_energy": jnp.array([3.0, 3.01, 3.02]),
+    }
+
+    plt.close("all")
+    monkeypatch.setattr(plt, "show", lambda: None)
+    try:
+        plot(output)
+        fig = plt.figure(plt.get_fignums()[0])
+        axes_by_title = {ax.get_title(): ax for ax in fig.axes}
+
+        plotted_dnk1 = np.asarray(axes_by_title["Species 1 density fluctuation"].lines[0].get_ydata())
+        plotted_dnk2 = np.asarray(axes_by_title["Species 2 density fluctuation"].lines[0].get_ydata())
+
+        expected_dnk1 = np.asarray(
+            jnp.abs(dCk_unpacked[:, 0, ny, nx, nz].imag) * alpha_s[0] * alpha_s[1] * alpha_s[2]
+        )
+        expected_dnk2 = np.asarray(
+            jnp.abs(dCk_unpacked[:, Nn * Nm * Np, ny, nx, nz].imag) * alpha_s[3] * alpha_s[4] * alpha_s[5]
+        )
+
+        np.testing.assert_allclose(plotted_dnk1, expected_dnk1, rtol=0, atol=1e-14)
+        np.testing.assert_allclose(plotted_dnk2, expected_dnk2, rtol=0, atol=1e-14)
+    finally:
+        plt.close("all")
