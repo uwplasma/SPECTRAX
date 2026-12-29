@@ -8,6 +8,7 @@ equations (:func:`Hermite_Fourier_system`).
 import jax.numpy as jnp
 from jax import jit
 from functools import partial
+from ._initialization import _per_species
 
 __all__ = ['plasma_current', 'Hermite_Fourier_system']
 
@@ -27,8 +28,9 @@ def plasma_current(qs, alpha_s, u_s, Ck, Nn, Nm, Np, Ns):
         Velocity shift for each species.
     Ck : jnp.ndarray, shape (Ns * Np * Nm * Nn, Ny, Nx//2+1, Nz)
         Hermite-Fourier coefficients for all species stacked along the first axis.
-    Nn, Nm, Np : int
-        Number of Hermite modes in x, y, and z respectively.
+    Nn, Nm, Np : int or tuple of int
+        Number of Hermite modes in x, y, and z respectively; a tuple gives one count per
+        species and masks unused padded modes.
     Ns : int
         Number of species.
 
@@ -37,6 +39,8 @@ def plasma_current(qs, alpha_s, u_s, Ck, Nn, Nm, Np, Ns):
     jnp.ndarray, shape (3, Ny, Nx, Nz)
         The total Ampère-Maxwell current components `(Jx, Jy, Jz)`.
     """
+    Nns, Nms, Nps = (_per_species(N, Ns) for N in (Nn, Nm, Np))
+    Nn, Nm, Np = max(Nns), max(Nms), max(Nps)
     # Reshape Ck into structured Hermite-Fourier coefficients: (Ns, Np, Nm, Nn, Ny, Nx//2+1, Nz)
     Ck = Ck.reshape(Ns, Np, Nm, Nn, *Ck.shape[-3:])
     
@@ -46,9 +50,9 @@ def plasma_current(qs, alpha_s, u_s, Ck, Nn, Nm, Np, Ns):
 
     # Grab the modes we need (0,1,1,1) for jx, jy, jz contributions
     C0 = Ck[:, 0, 0, 0]  # shape: (Ns, Ny, Nx//2+1, Nz)
-    C100 = Ck[:, 0, 0, 1] if Nn > 1 else jnp.zeros_like(C0)
-    C010 = Ck[:, 0, 1, 0] if Nm > 1 else jnp.zeros_like(C0)
-    C001 = Ck[:, 1, 0, 0] if Np > 1 else jnp.zeros_like(C0)
+    C100 = jnp.where((jnp.asarray(Nns) > 1)[:, None, None, None], Ck[:, 0, 0, 1], 0) if Nn > 1 else jnp.zeros_like(C0)
+    C010 = jnp.where((jnp.asarray(Nms) > 1)[:, None, None, None], Ck[:, 0, 1, 0], 0) if Nm > 1 else jnp.zeros_like(C0)
+    C001 = jnp.where((jnp.asarray(Nps) > 1)[:, None, None, None], Ck[:, 1, 0, 0], 0) if Np > 1 else jnp.zeros_like(C0)
 
     # Pull out alpha and u components
     a0, a1, a2 = alpha[:, 0], alpha[:, 1], alpha[:, 2]
@@ -183,7 +187,7 @@ def Hermite_Fourier_system(Ck, C, F, kx_grid, ky_grid, kz_grid, k2_grid, col,
         jnp.sqrt(2) * sqrt_m_minus * (u0 / a1) * shift_multi(C, dn=0, dm=-1, dp=0))
 
 
-    Col  = -nu * col[None, :, :, :, None, None, None] * Ck
+    Col  = -nu * col[..., None, None, None] * Ck
     
     Diff = -D * k2_grid * Ck
         
