@@ -6,6 +6,7 @@ This module is intentionally lightweight and expects the dictionary returned by
 
 import matplotlib.pyplot as plt
 import jax.numpy as jnp
+from ._hermite_basis import unpack_total_degree
 from ._inverse_transform import inverse_HF_transform
 from matplotlib.animation import FuncAnimation
 
@@ -27,6 +28,10 @@ def plot(output):
     Nx = output["Nx"]; Ny = output["Ny"]; Nz = output["Nz"]
     Nn = int(output["Nn"]); Nm = int(output["Nm"]); Np = int(output["Np"])
     dn1 = output["dn1"]; Ck = output["Ck"]; dCk = output["dCk"]
+    if "moment_indices" in output:
+        Ns = int(output["Ns"])
+        Ck = unpack_total_degree(Ck, Nn, Nm, Np, Ns)
+        dCk = unpack_total_degree(dCk, Nn, Nm, Np, Ns)
     t_max = output["t_max"]
     nx = output["nx"] if Nx > 1 else 0
     ny = output["ny"] if Ny > 1 else 0
@@ -53,12 +58,12 @@ def plot(output):
     axes[1, 0].set(xlabel=r"Time ($\omega_{pe}^{-1}$)", ylabel="Relative Energy Error", yscale="log")
     
     # Plot electron density fluctuation vs t.
-    dnk1 = jnp.abs(output["dCk"][:, 0, ny, nx, nz].imag) * alpha_s[0] * alpha_s[1] * alpha_s[2]
+    dnk1 = jnp.abs(dCk[:, 0, ny, nx, nz].imag) * alpha_s[0] * alpha_s[1] * alpha_s[2]
     axes[1, 1].plot(time, dnk1, label=r'$|\delta n^{S1}_{k}|$', linestyle='-', linewidth=2.0)
     axes[1, 1].set(title='Species 1 density fluctuation', ylabel=r'$log(|\delta n^{s1}_{k}|)$', xlabel=r'$t\omega_{pe}$', yscale="log")
     
     # Plot ion density fluctuation vs t.
-    dnk2 = jnp.abs(output["dCk"][:, Nn * Nm * Np, ny, nx, nz].imag) * alpha_s[3] * alpha_s[4] * alpha_s[5]
+    dnk2 = jnp.abs(dCk[:, Nn * Nm * Np, ny, nx, nz].imag) * alpha_s[3] * alpha_s[4] * alpha_s[5]
     axes[1, 2].plot(time, dnk2, label=r'$|\delta n^{s2}_{k}|$', linestyle='-', linewidth=2.0)
     axes[1, 2].set(title='Species 2 density fluctuation', ylabel=r'$log(|\delta n^{s2}_{k}|)$', xlabel=r'$t\omega_{pe}$', yscale="log")
     

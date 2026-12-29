@@ -7,7 +7,13 @@ from functools import partial
 from diffrax import (diffeqsolve, Dopri8, ODETerm,
                      SaveAt, PIDController, TqdmProgressMeter, NoProgressMeter, ConstantStepSize)
 from ._initialization import initialize_simulation_parameters
-from ._model import plasma_current, Hermite_Fourier_system
+from ._hermite_basis import total_degree_mode_count
+from ._model import (
+    Hermite_Fourier_system,
+    _Hermite_Fourier_system_packed,
+    plasma_current,
+    _plasma_current_packed,
+)
 from ._diagnostics import diagnostics
 
 __all__ = ["cross_product", "ode_system", "simulation"]
@@ -76,31 +82,38 @@ def ode_system(Nx, Ny, Nz, Nn, Nm, Np, Ns, t, Ck_Fk, args):
         Derivatives matching the Hermite and field coefficient arrays.
     """
 
-    (qs, nu, D, Omega_cs, alpha_s, u_s,
-     Lx, Ly, Lz, kx_grid, ky_grid, kz_grid, k2_grid, nabla, col,
-     sqrt_n_plus, sqrt_n_minus, sqrt_m_plus, sqrt_m_minus, sqrt_p_plus, sqrt_p_minus
-    ) = args[7:]
+    return _vlasov_maxwell_rhs(Nx, Ny, Nz, Ck_Fk, args[7:], (
+        lambda Ck, C, F, kx, ky, kz, k2, col, sqrts, Lx, Ly, Lz, nu, D, a, u, q, Oc, mask23: (
+            Hermite_Fourier_system(Ck, C, F, kx, ky, kz, k2, col, *sqrts, Lx, Ly, Lz, nu, D, a, u, q, Oc, Nn, Nm, Np, Ns, mask23=mask23)
+        ),
+        lambda Ck, q, a, u: plasma_current(q, a, u, Ck, Nn, Nm, Np, Ns),
+    ))
 
+
+def _vlasov_maxwell_rhs(Nx, Ny, Nz, Ck_Fk, common, ops):
+    (qs, nu, D, Omega_cs, alpha_s, u_s, Lx, Ly, Lz,
+     kx_grid, ky_grid, kz_grid, k2_grid, nabla, col, *sqrts) = common
     Ck, Fk = Ck_Fk
-
-
-    # Build the 2/3 mask once per call (JIT will constant-fold it since Nx/Ny/Nz are static)
     mask23 = _twothirds_mask(Ny, Nx, Nz)
-
     F = jnp.fft.irfftn(Fk * mask23, s=(Nz, Ny, Nx), axes=(-1, -3, -2), norm="forward")
     C = jnp.fft.irfftn(Ck * mask23, s=(Nz, Ny, Nx), axes=(-1, -3, -2), norm="forward")
-
-    dCk_s_dt = Hermite_Fourier_system(Ck, C, F, kx_grid, ky_grid, kz_grid, k2_grid, col, 
-                                      sqrt_n_plus, sqrt_n_minus, sqrt_m_plus, sqrt_m_minus, sqrt_p_plus, sqrt_p_minus, 
-                                      Lx, Ly, Lz, nu, D, alpha_s, u_s, qs, Omega_cs, Nn, Nm, Np, Ns, mask23=mask23)
-
+    rhs_fn, current_fn = ops
+    dCk_s_dt = rhs_fn(Ck, C, F, kx_grid, ky_grid, kz_grid, k2_grid, col, sqrts, Lx, Ly, Lz, nu, D, alpha_s, u_s, qs, Omega_cs, mask23)
     dBk_dt = -1j * cross_product(nabla, Fk[:3])
-    
-    current = plasma_current(qs, alpha_s, u_s, Ck, Nn, Nm, Np, Ns)
-    dEk_dt = 1j * cross_product(nabla, Fk[3:]) - current / Omega_cs[0]
+    dEk_dt = 1j * cross_product(nabla, Fk[3:]) - current_fn(Ck, qs, alpha_s, u_s) / Omega_cs[0]
+    return dCk_s_dt, jnp.concatenate([dEk_dt, dBk_dt], axis=0)
 
-    dFk_dt = jnp.concatenate([dEk_dt, dBk_dt], axis=0)
-    return dCk_s_dt, dFk_dt
+
+@partial(jit, static_argnames=['Nx', 'Ny', 'Nz', 'M', 'Ns'])
+def _ode_system_packed(Nx, Ny, Nz, M, Ns, t, Ck_Fk, args):
+    common, shift_idx, moment_indices = args[5:-2], args[-2], args[-1]
+    return _vlasov_maxwell_rhs(Nx, Ny, Nz, Ck_Fk, common, (
+        lambda Ck, C, F, kx, ky, kz, k2, col, sqrts, Lx, Ly, Lz, nu, D, a, u, q, Oc, mask23: (
+            _Hermite_Fourier_system_packed(
+                Ck, C, F, kx, ky, kz, k2, col, *sqrts, shift_idx, Lx, Ly, Lz, nu, D, a, u, q, Oc, M, Ns, mask23=mask23)
+        ),
+        lambda Ck, q, a, u: _plasma_current_packed(q, a, u, Ck, moment_indices, M, Ns),
+    ))
 
 def _stepsize_controller(adaptive_time_step, tolerance, dtmin=None):
     """PID control at `tolerance` with an optional step floor `dtmin` (None: no floor), or constant steps."""
@@ -109,10 +122,10 @@ def _stepsize_controller(adaptive_time_step, tolerance, dtmin=None):
     return PIDController(rtol=tolerance, atol=tolerance, dtmin=dtmin, force_dtmin=False)
 
 @partial(jit, static_argnames=['Nx', 'Ny', 'Nz', 'Nn', 'Nm', 'Np', 'Ns', 'timesteps', 'solver', 'adaptive_time_step',
-                                'dtmin', 'max_steps', 'throw'])
-def simulation(input_parameters={}, Nx=33, Ny=1, Nz=1, Nn=20, Nm=1, Np=1, Ns=2, 
-               timesteps=200, dt = 0.01, solver=Dopri8(), adaptive_time_step=True, dtmin=None, max_steps=1000000,
-               throw=True):
+                                'dtmin', 'max_steps', 'throw', 'truncation', 'hypercollision'])
+def simulation(input_parameters={}, Nx=33, Ny=1, Nz=1, Nn=20, Nm=1, Np=1, Ns=2,
+               timesteps=200, dt=0.01, solver=Dopri8(), adaptive_time_step=True, dtmin=None, max_steps=1000000,
+               throw=True, truncation='tensor', hypercollision=None):
     """
     Run a spectral Vlasov-Maxwell simulation and return the solution together with
     the parameter dictionary used to produce it.
@@ -146,6 +159,10 @@ def simulation(input_parameters={}, Nx=33, Ny=1, Nz=1, Nn=20, Nm=1, Np=1, Ns=2,
     throw : bool, optional
         Raise on integration failure; with False the failure is reported in `solver_result`,
         and only the first `num_valid_times` saved times (`valid_times`) hold a solution.
+    truncation : {'tensor', 'total_degree'}, optional
+        Velocity-space Hermite truncation (default ``'tensor'``).
+    hypercollision : {'axis', 'total_degree'} or None, optional
+        Hypercollision operator passed to `initialize_simulation_parameters`.
 
     Returns
     -------
@@ -154,46 +171,44 @@ def simulation(input_parameters={}, Nx=33, Ny=1, Nz=1, Nn=20, Nm=1, Np=1, Ns=2,
         solver statistics, perturbation diagnostics, and all simulation parameters.
     """
     
-    # **Initialize simulation parameters**
-    parameters = initialize_simulation_parameters(input_parameters, Nx, Ny, Nz, Nn, Nm, Np, Ns, timesteps, dt)
-
-    # Preserve the species and Hermite axes for the integrator.
-    initial_conditions = (
-        parameters["Ck_0"].reshape(Ns, Np, Nm, Nn, Ny, Nx//2+1, Nz),
-        parameters["Fk_0"].reshape(6, Ny, Nx//2+1, Nz),
+    parameters = initialize_simulation_parameters(
+        input_parameters, Nx, Ny, Nz, Nn, Nm, Np, Ns, timesteps, dt,
+        truncation=truncation, hypercollision=hypercollision,
     )
-
-    # Define the time array for data output.
     time = jnp.linspace(0, parameters["t_max"], timesteps)
-    
-    # Arguments for the ODE system.
-    args = (Nx, Ny, Nz, Nn, Nm, Np, Ns, parameters["qs"], parameters["nu"], parameters["D"],
-            parameters["Omega_cs"], parameters["alpha_s"], parameters["u_s"], 
-            parameters["Lx"], parameters["Ly"], parameters["Lz"],
-            parameters["kx_grid"], parameters["ky_grid"], parameters["kz_grid"], 
-            parameters["k2_grid"], parameters["nabla"], parameters["collision_matrix"], 
-            parameters["sqrt_n_plus"], parameters["sqrt_n_minus"],
-            parameters["sqrt_m_plus"], parameters["sqrt_m_minus"],
-            parameters["sqrt_p_plus"], parameters["sqrt_p_minus"])
-    
-
     stepsize_controller = _stepsize_controller(adaptive_time_step, parameters["ode_tolerance"], dtmin)
+    common_args = (
+        parameters["qs"], parameters["nu"], parameters["D"],
+        parameters["Omega_cs"], parameters["alpha_s"], parameters["u_s"],
+        parameters["Lx"], parameters["Ly"], parameters["Lz"],
+        parameters["kx_grid"], parameters["ky_grid"], parameters["kz_grid"],
+        parameters["k2_grid"], parameters["nabla"], parameters["collision_matrix"],
+        parameters["sqrt_n_plus"], parameters["sqrt_n_minus"],
+        parameters["sqrt_m_plus"], parameters["sqrt_m_minus"],
+        parameters["sqrt_p_plus"], parameters["sqrt_p_minus"],
+    )
+    Fk_0 = parameters["Fk_0"].reshape(6, Ny, Nx//2+1, Nz)
+    if truncation == "total_degree":
+        modes_per_species = total_degree_mode_count(Nn, Nm, Np)
+        initial_conditions = (parameters["Ck_0"].reshape(Ns, modes_per_species, Ny, Nx//2+1, Nz), Fk_0)
+        args = (Nx, Ny, Nz, modes_per_species, Ns, *common_args, parameters["shift_idx"], parameters["moment_indices"])
+        ode_system_partial = partial(_ode_system_packed, Nx, Ny, Nz, modes_per_species, Ns)
+    else:
+        modes_per_species = Nn * Nm * Np
+        initial_conditions = (parameters["Ck_0"].reshape(Ns, Np, Nm, Nn, Ny, Nx//2+1, Nz), Fk_0)
+        args = (Nx, Ny, Nz, Nn, Nm, Np, Ns, *common_args)
+        ode_system_partial = partial(ode_system, Nx, Ny, Nz, Nn, Nm, Np, Ns)
 
-    # Solve the ODE system
-    ode_system_partial = partial(ode_system, Nx, Ny, Nz, Nn, Nm, Np, Ns)
     sol = diffeqsolve(
         ODETerm(ode_system_partial), solver=solver,
         stepsize_controller=stepsize_controller,
         t0=0, t1=parameters["t_max"], dt0=dt,
         y0=initial_conditions, args=args, saveat=SaveAt(ts=time),
         max_steps=max_steps, progress_meter=TqdmProgressMeter(), throw=throw)
-        
-    # Reshape the solution to extract Ck and Fk
-    Ck = sol.ys[0].reshape(len(sol.ts), Ns * Nn * Nm * Np, Ny, Nx//2+1, Nz)
+
+    Ck = sol.ys[0].reshape(len(sol.ts), Ns * modes_per_species, Ny, Nx//2+1, Nz)
     Fk = sol.ys[1]
-    
-    # Set n = 0, k = 0 mode to zero to get array with time evolution of perturbation.
-    dCk = Ck.at[:, jnp.arange(Ns) * Nn * Nm * Np, 0, 0, 0].set(0)
+    dCk = Ck.at[:, jnp.arange(Ns) * modes_per_species, 0, 0, 0].set(0)
     
     # Output results
     # Diffrax fills saves after a failed solve with inf; flag them so they are never read as data.

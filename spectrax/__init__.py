@@ -25,6 +25,7 @@ jax.config.update("jax_persistent_cache_min_entry_size_bytes", 0)
 from .version import __version__
 
 from ._diagnostics import *
+from ._hermite_basis import *
 from ._initialization import *
 from ._initialize_maxwellian import *
 from ._inverse_transform import *

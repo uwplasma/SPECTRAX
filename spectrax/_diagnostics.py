@@ -172,14 +172,15 @@ def diagnostics(output: dict) -> None:
         return k0 * mask.astype(k0.dtype)
 
     # Low-order Hermite moments
-    C000 = _take_mode(0, 0, 0)
-    C100 = _take_mode(1, 0, 0)
-    C010 = _take_mode(0, 1, 0)
-    C001 = _take_mode(0, 0, 1)
-
-    C200 = _take_mode(2, 0, 0)
-    C020 = _take_mode(0, 2, 0)
-    C002 = _take_mode(0, 0, 2)
+    if "moment_indices" in output:
+        idx = output["moment_indices"]
+        Ck_pad = jnp.pad(Ck_rs, ((0, 0), (0, 0), (0, 1), (0, 0), (0, 0), (0, 0)))
+        C000 = Ck_rs[:, :, 0, 0, 0, 0]
+        C100, C010, C001, C200, C020, C002 = (Ck_pad[:, :, idx[k], 0, 0, 0] for k in range(6))
+    else:
+        C000 = _take_mode(0, 0, 0)
+        C100, C010, C001 = _take_mode(1, 0, 0), _take_mode(0, 1, 0), _take_mode(0, 0, 1)
+        C200, C020, C002 = _take_mode(2, 0, 0), _take_mode(0, 2, 0), _take_mode(0, 0, 2)
 
     # Species parameters
     alpha = alpha_s.reshape(Ns, 3)
