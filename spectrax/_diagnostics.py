@@ -17,7 +17,10 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
+import jax
 import jax.numpy as jnp
+
+from ._relativistic import _validate_inv_c2, relativistic_kinetic_energy
 
 __all__ = ["diagnostics"]
 
@@ -88,6 +91,7 @@ def diagnostics(output: dict) -> None:
         - ``Nn``, ``Nm``, ``Np`` to decode flattened Hermite indices
         - ``mi_me`` for legacy 2-species Debye length and mass scaling
         - ``ms`` or ``masses`` for general per-species mass scaling
+        - ``inv_c2`` for relativistic kinetic energy when ``inv_c2 > 0``
 
     Added keys
     ----------
@@ -154,48 +158,65 @@ def diagnostics(output: dict) -> None:
     # Original k_norm convention (species 0, x thermal).
     k_norm = jnp.sqrt(2.0) * jnp.pi * alpha_s[0] / Lx
 
-    # Reshape Ck into species blocks along Hermite axis:
-    # (Nt, Htot, Ny, Nx//2+1, Nz) -> (Nt, Ns, Hs, Ny, Nx//2+1, Nz)
-    Ck_rs = Ck.reshape(Ck.shape[0], Ns, Hs, Ny, Nx_kept, Nz)
-
-    def _take_mode(n: int, m: int, p: int) -> jnp.ndarray:
-        """Gather a Hermite coefficient using explicit (n, m, p) indices."""
-        # Flatten the index based on Nn, Nm, Np
-        offset = n + Nn * m + Nn * Nm * p
-        offset = jnp.asarray(offset, dtype=jnp.int32)
-        off_clip = jnp.clip(offset, 0, Hs - 1)
-        gathered = jnp.take(Ck_rs, off_clip, axis=2, mode="clip")  # (Nt, Ns, Ny, Nx, Nz)
-        k0 = gathered[:, :, 0, 0, 0]              # (Nt, Ns)
-        
-        # Strictly mask out modes that fall outside the allocated resolution
-        mask = (n < Nn) & (m < Nm) & (p < Np) & (n >= 0) & (m >= 0) & (p >= 0)
-        return k0 * mask.astype(k0.dtype)
-
-    # Low-order Hermite moments
-    C000 = _take_mode(0, 0, 0)
-    C100 = _take_mode(1, 0, 0)
-    C010 = _take_mode(0, 1, 0)
-    C001 = _take_mode(0, 0, 1)
-
-    C200 = _take_mode(2, 0, 0)
-    C020 = _take_mode(0, 2, 0)
-    C002 = _take_mode(0, 0, 2)
-
-    # Species parameters
-    alpha = alpha_s.reshape(Ns, 3)
-    u = u_s.reshape(Ns, 3)
     masses = _infer_masses(output, Ns)
+    inv_c2 = _validate_inv_c2(output.get("inv_c2", 0.0))
+    use_relativistic = isinstance(inv_c2, jax.core.Tracer) or (inv_c2 > 0.0)
 
-    a0, a1, a2 = alpha[:, 0], alpha[:, 1], alpha[:, 2]
-    u0, u1, u2 = u[:, 0], u[:, 1], u[:, 2]
+    if use_relativistic:
+        Nn_i = int(output.get("Nn", Hs))
+        Nm_i = int(output.get("Nm", 1))
+        Np_i = int(output.get("Np", 1))
+        if Nn_i * Nm_i * Np_i != Hs:
+            raise ValueError(
+                f"Nn*Nm*Np={Nn_i * Nm_i * Np_i} does not match Ck.shape[1]//Ns={Hs}."
+            )
+        kinetic_energy_species = jax.vmap(
+            lambda ck: relativistic_kinetic_energy(
+                ck, alpha_s, u_s, masses, inv_c2, Nn_i, Nm_i, Np_i, Ns
+            )
+        )(Ck)
+    else:
+        # Reshape Ck into species blocks along Hermite axis:
+        # (Nt, Htot, Ny, Nx//2+1, Nz) -> (Nt, Ns, Hs, Ny, Nx//2+1, Nz)
+        Ck_rs = Ck.reshape(Ck.shape[0], Ns, Hs, Ny, Nx_kept, Nz)
 
-    pref = 0.5 * masses * a0 * a1 * a2  # (Ns,)
+        def _take_mode(n: int, m: int, p: int) -> jnp.ndarray:
+            """Gather a Hermite coefficient using explicit (n, m, p) indices."""
+            # Flatten the index based on Nn, Nm, Np
+            offset = n + Nn * m + Nn * Nm * p
+            offset = jnp.asarray(offset, dtype=jnp.int32)
+            off_clip = jnp.clip(offset, 0, Hs - 1)
+            gathered = jnp.take(Ck_rs, off_clip, axis=2, mode="clip")  # (Nt, Ns, Ny, Nx, Nz)
+            k0 = gathered[:, :, 0, 0, 0]              # (Nt, Ns)
 
-    term0 = (0.5 * (a0**2 + a1**2 + a2**2) + (u0**2 + u1**2 + u2**2))  # (Ns,)
-    term1 = jnp.sqrt(2.0) * (a0 * u0 * C100 + a1 * u1 * C010 + a2 * u2 * C001)  # (Nt, Ns)
-    term2 = (1.0 / jnp.sqrt(2.0)) * (a0**2 * C200 + a1**2 * C020 + a2**2 * C002)  # (Nt, Ns)
+            # Strictly mask out modes that fall outside the allocated resolution
+            mask = (n < Nn) & (m < Nm) & (p < Np) & (n >= 0) & (m >= 0) & (p >= 0)
+            return k0 * mask.astype(k0.dtype)
 
-    kinetic_energy_species = pref[None, :] * (term0[None, :] * C000 + term1 + term2)  # (Nt, Ns)
+        # Low-order Hermite moments
+        C000 = _take_mode(0, 0, 0)
+        C100 = _take_mode(1, 0, 0)
+        C010 = _take_mode(0, 1, 0)
+        C001 = _take_mode(0, 0, 1)
+
+        C200 = _take_mode(2, 0, 0)
+        C020 = _take_mode(0, 2, 0)
+        C002 = _take_mode(0, 0, 2)
+
+        # Species parameters
+        alpha = alpha_s.reshape(Ns, 3)
+        u = u_s.reshape(Ns, 3)
+
+        a0, a1, a2 = alpha[:, 0], alpha[:, 1], alpha[:, 2]
+        u0, u1, u2 = u[:, 0], u[:, 1], u[:, 2]
+
+        pref = 0.5 * masses * a0 * a1 * a2  # (Ns,)
+
+        term0 = (0.5 * (a0**2 + a1**2 + a2**2) + (u0**2 + u1**2 + u2**2))  # (Ns,)
+        term1 = jnp.sqrt(2.0) * (a0 * u0 * C100 + a1 * u1 * C010 + a2 * u2 * C001)  # (Nt, Ns)
+        term2 = (1.0 / jnp.sqrt(2.0)) * (a0**2 * C200 + a1**2 * C020 + a2**2 * C002)  # (Nt, Ns)
+
+        kinetic_energy_species = pref[None, :] * (term0[None, :] * C000 + term1 + term2)  # (Nt, Ns)
     kinetic_energy = jnp.sum(kinetic_energy_species, axis=1)  # (Nt,)
     # Field energy
     rfft_weights = jnp.full(Nx_kept, 2.0)
