@@ -130,7 +130,7 @@ for output, name, c in zip(runs, names, ('k', 'r')):
 axes[2].set(xlabel=r'$\omega_{pe} t$', ylabel=r'$\Delta W_{EM}/E_0$', title='(c) field-to-plasma conversion'); axes[2].legend()
 for ax, output, name in zip(axes[3:], runs, names):
     im = ax.imshow(Jz(output, -1), origin='lower', cmap='RdBu_r', extent=(0, Lx, 0, Ly))
-    ax.set(title=f'({'d' if ax is axes[3] else 'e'}) $J_z$, {name}, $t={t_max:.0f}$', xlabel='$x/d_e$', ylabel='$y/d_e$')
+    ax.set(title=f"({'d' if ax is axes[3] else 'e'}) $J_z$, {name}, $t={t_max:.0f}$", xlabel='$x/d_e$', ylabel='$y/d_e$')
     fig.colorbar(im, ax=ax)
 fig.savefig('OT_optimization.png', dpi=100)
 plt.show()
