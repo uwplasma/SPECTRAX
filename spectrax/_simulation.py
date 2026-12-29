@@ -83,8 +83,9 @@ def ode_system(Nx, Ny, Nz, Nn, Nm, Np, Ns, t, Ck_Fk, args):
     ) = args[7:]
 
     Ck, Fk = Ck_Fk
-    hs = tuple(zip(*(_per_species(N, Ns) for N in (Nn, Nm, Np))))
-    Nn, Nm, Np = (max(N) for N in zip(*hs))
+    hs_axes = tuple(_per_species(N, Ns) for N in (Nn, Nm, Np))
+    hs = tuple(zip(*hs_axes))
+    Nn, Nm, Np = (max(N) for N in hs_axes)
 
     # Build the 2/3 mask once per call (JIT will constant-fold it since Nx/Ny/Nz are static)
     mask23 = _twothirds_mask(Ny, Nx, Nz)
@@ -112,7 +113,7 @@ def ode_system(Nx, Ny, Nz, Nn, Nm, Np, Ns, t, Ck_Fk, args):
 
     dBk_dt = -1j * cross_product(nabla, Fk[:3])
     
-    current = plasma_current(qs, alpha_s, u_s, Ck, Nn, Nm, Np, Ns)
+    current = plasma_current(qs, alpha_s, u_s, Ck, *hs_axes, Ns)
     dEk_dt = 1j * cross_product(nabla, Fk[3:]) - current / Omega_cs[0]
 
     dFk_dt = jnp.concatenate([dEk_dt, dBk_dt], axis=0)
@@ -142,7 +143,8 @@ def simulation(input_parameters={}, Nx=33, Ny=1, Nz=1, Nn=20, Nm=1, Np=1, Ns=2,
     Nn, Nm, Np : int or tuple of int, optional
         Number of Hermite modes per velocity-space axis. A tuple gives one count per species
         (e.g. ``Nn=(64, 16)`` for electrons and ions); the state is then padded to the largest
-        count, with ``Ck`` indexed as ``s*Nn_max*Nm_max*Np_max + ...`` and the unused modes zero.
+        count, with ``Ck`` indexed as ``s*Nn_max*Nm_max*Np_max + ...`` and the unused modes
+        zeroed on entry and kept zero.
     Ns : int, optional
         Number of species.
     timesteps : int, optional

@@ -1,5 +1,6 @@
 """Simulation parameter initialization and TOML configuration loading."""
 
+import numpy as np
 import jax.numpy as jnp
 from jax import jit
 from functools import partial
@@ -12,11 +13,34 @@ from .midpoint_solver import ImplicitMidpoint
 __all__ = ["load_parameters", "initialize_simulation_parameters"]
 
 def _per_species(N, Ns):
-    """Hermite counts as a length-`Ns` tuple: an int applies to every species, a sequence is per species."""
-    N = (N,) * Ns if isinstance(N, int) else tuple(N)
+    """Hermite counts as a length-`Ns` tuple of positive ints: an int applies to every species, a sequence is per species."""
+    if isinstance(N, (bool, np.bool_)):
+        raise ValueError(f"Hermite counts must be positive integers, got {N!r}.")
+    if isinstance(N, (int, np.integer)):
+        N = (N,) * Ns
+    else:
+        try:
+            N = tuple(N)
+        except TypeError as exc:
+            raise ValueError(
+                f"Hermite counts must be a positive int or sequence of {Ns} positive ints, got {N!r}."
+            ) from exc
     if len(N) != Ns:
         raise ValueError(f"Hermite counts {N} must be one int or one entry per species (Ns={Ns}).")
-    return N
+    out = []
+    for v in N:
+        if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)) or v <= 0:
+            raise ValueError(f"Hermite counts must be positive integers, got {N!r}.")
+        out.append(int(v))
+    return tuple(out)
+
+def _species_hermite_mask(Nns, Nms, Nps):
+    """Boolean mask of shape `(Ns, Np, Nm, Nn)` selecting each species' active Hermite modes."""
+    Nn, Nm, Np = max(Nns), max(Nms), max(Nps)
+    p = jnp.arange(Np)[None, :, None, None] < jnp.asarray(Nps)[:, None, None, None]
+    m = jnp.arange(Nm)[None, None, :, None] < jnp.asarray(Nms)[:, None, None, None]
+    n = jnp.arange(Nn)[None, None, None, :] < jnp.asarray(Nns)[:, None, None, None]
+    return p & m & n
 
 @partial(jit, static_argnames=['Nx', 'Ny', 'Nz','Nn', 'Nm', 'Np', 'Ns', 'timesteps'])
 def initialize_simulation_parameters(user_parameters={}, Nx=33, Ny=1, Nz=1, Nn=50, Nm=1, Np=1, Ns=2, timesteps=500, dt=0.01):
@@ -37,7 +61,8 @@ def initialize_simulation_parameters(user_parameters={}, Nx=33, Ny=1, Nz=1, Nn=5
         Number of Fourier modes along each spatial direction.
     Nn, Nm, Np : int or tuple of int, optional
         Number of Hermite modes along each velocity-space axis; a tuple gives one count per
-        species. The state is padded to the largest count (`Nn`, `Nm`, `Np` in the output).
+        species. The state is padded to the largest count (`Nn`, `Nm`, `Np` in the output),
+        and unused modes beyond each species' count are zeroed.
     Ns : int, optional
         Number of particle species represented in the simulation.
     timesteps : int, optional
@@ -117,6 +142,13 @@ def initialize_simulation_parameters(user_parameters={}, Nx=33, Ny=1, Nz=1, Nn=5
         if isinstance(value, list):
             parameters[key] = jnp.array(value)
 
+    if len(set(zip(Nns, Nms, Nps))) > 1:
+        Ck_0 = jnp.asarray(parameters["Ck_0"])
+        active = _species_hermite_mask(Nns, Nms, Nps)[..., None, None, None]
+        parameters["Ck_0"] = jnp.where(
+            active, Ck_0.reshape(Ns, Np, Nm, Nn, *Ck_0.shape[-3:]), 0
+        ).reshape(Ck_0.shape)
+
     # Real-valued fft leaves only the positive-k elements on the last axis given.
     # We choose the x-axis since this gets us the savings in 1D as well as 2D/3D.
     kx_simulation = jnp.fft.rfftfreq(Nx) * Nx * 2 * jnp.pi
@@ -131,13 +163,15 @@ def initialize_simulation_parameters(user_parameters={}, Nx=33, Ny=1, Nz=1, Nn=5
         """Hypercollision weights (Ns, Np, Nm, Nn), each species normalized by its own counts."""
         def safe(Nspec, i):
             N = jnp.array(Nspec)[:, None, None, None]
+            active = (N > 3) & (i < N)
             term = i * (i - 1) * (i - 2)
-            denom = (N - 1) * (N - 2) * (N - 3)
-            return jnp.where(N > 3, term / denom, 0.0)
+            denom = jnp.where(N > 3, (N - 1) * (N - 2) * (N - 3), 1)
+            return jnp.where(active, term / denom, 0.0)
         p = jnp.arange(Np)[None, :, None, None]
         m = jnp.arange(Nm)[None, None, :, None]
         n = jnp.arange(Nn)[None, None, None, :]
-        return safe(Nns, n) + safe(Nms, m) + safe(Nps, p)
+        col = safe(Nns, n) + safe(Nms, m) + safe(Nps, p)
+        return jnp.where(_species_hermite_mask(Nns, Nms, Nps), col, 0.0)
     
     def build_coeff_tables(Nn, Nm, Np):
         p = jnp.arange(Np)[None, :, None, None, None, None, None]
