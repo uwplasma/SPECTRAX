@@ -50,7 +50,8 @@ values = {
     "Lx": lx, "Ly": ly, "Lz": 1.0, "mi_me": 16.0, "qs": jnp.array((-1.0, -1.0, 1.0, 1.0)), "alpha_s": alpha,
     "u_s": jnp.array((0, 0, -1 / 6, 0, 0, 1 / 6, 0, 0, 1 / 6, 0, 0, -1 / 6)) / a,
     "Omega_cs": jnp.array((omega_ce, omega_ce, 1.0 / 48.0, 1.0 / 48.0)), "nu": NU, "D": 0.0, "ode_tolerance": 1e-7,
-    "Ck_0": transform(Ck), "Fk_0": transform(jnp.concatenate((jnp.zeros_like(B), B)))}
+    "Ck_0": transform(Ck).reshape(4 * HERMITE**3, NY, NX // 2 + 1, 1),
+    "Fk_0": transform(jnp.concatenate((jnp.zeros_like(B), B)))}
 
 # Run in chunks so only the saved snapshots stay in memory; each chunk restarts from the previous final state.
 times, fields, currents, offset, start = [], [], [], 0.0, time.perf_counter()
@@ -82,11 +83,12 @@ np.divide(-1j * KY * fk[:, 3, :, :, 0] + 1j * KX * fk[:, 4, :, :, 0], k2, out=az
 az = np.fft.irfftn(az_k, s=(NY, NX), axes=(-2, -1), norm="forward").real
 jz = np.fft.irfftn(jz_k, s=(NY, NX), axes=(-2, -1), norm="forward").real
 
-# Growth: first y mode of (Bx, By) over the left half of the box, least-squares fit of its logarithm.
+# Growth: RMS over the left half of the box of the first y Fourier mode of (Bx, By), and a log-linear fit.
 half = (NX + 1) // 2
-magnetic = fields[:, 3:, :, :half, 0]
-phase = np.exp(2j * np.pi * np.arange(NY) / NY)
-amplitude = np.linalg.norm(np.sum(magnetic * phase[None, None, :, None], axis=(-2, -1)), axis=1) / np.sqrt(NY * half)
+magnetic = fields[:, 3:5, :, :half, 0]
+phase = np.exp(-2j * np.pi * np.arange(NY) / NY)
+mode = np.mean(magnetic * phase[None, None, :, None], axis=-2)
+amplitude = np.linalg.norm(mode, axis=(1, 2)) / np.sqrt(half)
 window = FIT_WINDOW or (T_MAX / 2.0, T_MAX)
 inside = (t >= window[0]) & (t <= window[1]) & (amplitude > 0)
 ts, logs = t[inside], np.log(amplitude[inside])
