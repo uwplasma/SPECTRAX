@@ -9,6 +9,7 @@ from diffrax import (diffeqsolve, Dopri8, ODETerm,
 from ._initialization import initialize_simulation_parameters
 from ._model import plasma_current, Hermite_Fourier_system
 from ._diagnostics import diagnostics
+from ._relativistic import _validate_inv_c2
 
 __all__ = ["cross_product", "ode_system", "simulation"]
 
@@ -79,6 +80,7 @@ def ode_system(Nx, Ny, Nz, Nn, Nm, Np, Ns, t, Ck_Fk, args, inv_c2=0.0):
         Derivatives matching the Hermite and field coefficient arrays.
     """
 
+    inv_c2 = _validate_inv_c2(inv_c2)
     (qs, nu, D, Omega_cs, alpha_s, u_s,
      Lx, Ly, Lz, kx_grid, ky_grid, kz_grid, k2_grid, nabla, col,
      sqrt_n_plus, sqrt_n_minus, sqrt_m_plus, sqrt_m_minus, sqrt_p_plus, sqrt_p_minus
@@ -149,7 +151,9 @@ def simulation(input_parameters={}, Nx=33, Ny=1, Nz=1, Nn=20, Nm=1, Np=1, Ns=2,
     inv_c2 : float, optional
         ``1 / c^2`` in the code units (velocities in units of ``c``: ``1.0`` is physical). Default ``0.0``: the
         nonrelativistic model, bitwise the previous behaviour. ``> 0`` selects the relativistic momentum-space
-        Hermite model (:mod:`spectrax._relativistic`); not yet supported with the pump frame or collisions.
+        Hermite model (:mod:`spectrax._relativistic`) and relativistic kinetic-energy diagnostics; must be finite
+        and non-negative. Hermite hypercollisionality (``nu``) damps modes ``>= 3`` and does not conserve
+        relativistic kinetic energy (set ``nu = 0.0`` for collisionless energy conservation).
     throw : bool, optional
         Raise on integration failure; with False the failure is reported in `solver_result`,
         and only the first `num_valid_times` saved times (`valid_times`) hold a solution.
@@ -161,6 +165,7 @@ def simulation(input_parameters={}, Nx=33, Ny=1, Nz=1, Nn=20, Nm=1, Np=1, Ns=2,
         solver statistics, perturbation diagnostics, and all simulation parameters.
     """
     
+    inv_c2 = _validate_inv_c2(inv_c2)
     # **Initialize simulation parameters**
     parameters = initialize_simulation_parameters(input_parameters, Nx, Ny, Nz, Nn, Nm, Np, Ns, timesteps, dt)
 
@@ -207,7 +212,8 @@ def simulation(input_parameters={}, Nx=33, Ny=1, Nz=1, Nn=20, Nm=1, Np=1, Ns=2,
     valid_times = jnp.isfinite(sol.ts)
     temporary_output = {"Ck": Ck, "Fk": Fk, "time": time, "dCk": dCk, "solver_stats": sol.stats,
                         "solver_result": sol.result, "valid_times": valid_times,
-                        "num_valid_times": jnp.sum(valid_times)}
-    output = {**temporary_output, **parameters}
+                        "num_valid_times": jnp.sum(valid_times),
+                        "Nn": Nn, "Nm": Nm, "Np": Np, "Ns": Ns, "inv_c2": inv_c2}
+    output = {**parameters, **temporary_output}
     diagnostics(output)
     return output

@@ -9,7 +9,7 @@ import jax.numpy as jnp
 from jax import jit
 from functools import partial
 
-from ._relativistic import speed_apply
+from ._relativistic import _validate_inv_c2, speed_apply
 
 __all__ = ['plasma_current', 'Hermite_Fourier_system']
 
@@ -43,6 +43,7 @@ def plasma_current(qs, alpha_s, u_s, Ck, Nn, Nm, Np, Ns, inv_c2=0.0):
     jnp.ndarray, shape (3, Ny, Nx, Nz)
         The total Ampère-Maxwell current components `(Jx, Jy, Jz)`.
     """
+    inv_c2 = _validate_inv_c2(inv_c2)
     # Reshape Ck into structured Hermite-Fourier coefficients: (Ns, Np, Nm, Nn, Ny, Nx//2+1, Nz)
     Ck = Ck.reshape(Ns, Np, Nm, Nn, *Ck.shape[-3:])
 
@@ -178,6 +179,7 @@ def Hermite_Fourier_system(Ck, C, F, kx_grid, ky_grid, kz_grid, k2_grid, col,
     q = qs[:, None, None, None, None, None, None]
     Omega_c = Omega_cs[:, None, None, None, None, None, None]
 
+    inv_c2 = _validate_inv_c2(inv_c2)
     if inv_c2 != 0.0:
         Nz_, Ny_, Nx_ = C.shape[-1], C.shape[-3], C.shape[-2]
         Vc = [speed_apply(Ck, i, alpha_s, u_s, inv_c2, Nn, Nm, Np, Ns) for i in range(3)]

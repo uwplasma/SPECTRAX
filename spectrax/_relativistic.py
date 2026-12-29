@@ -16,17 +16,36 @@ which equals the existing ladder for ``g(u) = u_i`` (``u_s + alpha T``) and is t
 otherwise. It is applied as nodal transforms along the three Hermite axes (cost ``O(N^4)`` per Fourier mode in 3V, ``O(N^2)`` in 1V).
 An axis with a single Hermite mode contributes a single node at its centre ``u_s``: that velocity component is treated as cold.
 
-Conservation (see ``docs`` of the PR): charge and momentum exact; streaming energy flux exact; the work identity
+Conservation: charge and canonical momentum are exact; streaming energy flux is exact; the work identity
 ``dK/dt = <J.E>`` holds to the spectral projection error of ``v`` (zero for the nonrelativistic ladder with N >= 3).
 """
 from __future__ import annotations
 
 from functools import lru_cache
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
 __all__ = ["hermite_nodes", "speed_apply", "gamma_minus_one_apply", "relativistic_kinetic_energy"]
+
+
+def _validate_inv_c2(inv_c2):
+    """Validate that a concrete ``inv_c2`` is a finite non-negative real scalar."""
+    if isinstance(inv_c2, jax.core.Tracer):
+        return inv_c2
+    if isinstance(inv_c2, bool):
+        raise ValueError(f"inv_c2 must be a finite non-negative real scalar, got {inv_c2!r}.")
+    try:
+        arr = np.asarray(inv_c2)
+    except Exception as exc:
+        raise ValueError(f"inv_c2 must be a finite non-negative real scalar, got {inv_c2!r}.") from exc
+    if arr.ndim != 0 or arr.dtype == np.bool_ or np.iscomplexobj(arr):
+        raise ValueError(f"inv_c2 must be a finite non-negative real scalar, got {inv_c2!r}.")
+    val = float(arr)
+    if not np.isfinite(val) or val < 0.0:
+        raise ValueError(f"inv_c2 must be finite and >= 0, got {inv_c2!r}.")
+    return 0.0 if val == 0.0 else val
 
 
 @lru_cache(maxsize=None)
@@ -54,6 +73,7 @@ def _apply_nodal(Ck, g, Nn, Nm, Np, Ns):
 
 def speed_apply(Ck, axis, alpha_s, u_s, inv_c2, Nn, Nm, Np, Ns):
     """Apply the velocity ``v_axis = u_axis / gamma`` (axis 0, 1, 2 for x, y, z) in the Hermite basis to ``Ck`` (shape ``(Ns, Np, Nm, Nn, ...)``)."""
+    inv_c2 = _validate_inv_c2(inv_c2)
     UX, UY, UZ, u2 = _node_grid(alpha_s, u_s, Nn, Nm, Np, Ns)
     comp = (UX, UY, UZ)[axis]
     return _apply_nodal(Ck, comp / jnp.sqrt(1.0 + inv_c2 * u2), Nn, Nm, Np, Ns)
@@ -61,6 +81,7 @@ def speed_apply(Ck, axis, alpha_s, u_s, inv_c2, Nn, Nm, Np, Ns):
 
 def gamma_minus_one_apply(Ck, alpha_s, u_s, inv_c2, Nn, Nm, Np, Ns):
     """Apply ``(gamma - 1) / inv_c2`` (``-> |u|^2 / 2`` as ``inv_c2 -> 0``, evaluated without cancellation)."""
+    inv_c2 = _validate_inv_c2(inv_c2)
     _, _, _, u2 = _node_grid(alpha_s, u_s, Nn, Nm, Np, Ns)
     return _apply_nodal(Ck, u2 / (1.0 + jnp.sqrt(1.0 + inv_c2 * u2)), Nn, Nm, Np, Ns)
 
@@ -70,7 +91,8 @@ def relativistic_kinetic_energy(Ck, alpha_s, u_s, masses, inv_c2, Nn, Nm, Np, Ns
 
     ``Ck`` has shape ``(Ns * Np * Nm * Nn, Ny, Nx//2+1, Nz)``. For ``inv_c2 = 0`` the limit ``m <|u|^2 / 2>`` is returned.
     """
-    C = Ck.reshape(Ns, Np, Nm, Nn, *Ck.shape[-3:])
+    inv_c2 = _validate_inv_c2(inv_c2)
+    C = Ck.reshape(Ns, Np, Nm, Nn, *Ck.shape[-3:])[..., 0, 0, 0]
     G = gamma_minus_one_apply(C, alpha_s, u_s, inv_c2, Nn, Nm, Np, Ns)
     a = alpha_s.reshape(Ns, 3)
-    return masses * a[:, 0] * a[:, 1] * a[:, 2] * jnp.real(G[:, 0, 0, 0, 0, 0, 0])
+    return masses * a[:, 0] * a[:, 1] * a[:, 2] * jnp.real(G[:, 0, 0, 0])

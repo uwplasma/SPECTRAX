@@ -1,12 +1,12 @@
 """Tests of the opt-in relativistic momentum-space Hermite model (``inv_c2 > 0``)."""
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
-import jax.numpy as jnp
 
-from spectrax import (Hermite_Fourier_system, plasma_current, simulation, speed_apply,
-                      relativistic_kinetic_energy)
+from spectrax import (Hermite_Fourier_system, diagnostics, gamma_minus_one_apply, plasma_current,
+                      relativistic_kinetic_energy, simulation, speed_apply)
 from spectrax._simulation import _twothirds_mask
-from spectrax._initialization import initialize_simulation_parameters
 
 
 def _system(Nn, Nm, Np, Nx, Ns=1, Lx=5.0):
@@ -179,3 +179,126 @@ def test_simulation_relativistic_runs_and_conserves_charge():
     d = np.max(np.abs(np.asarray(out["Ck"]) - np.asarray(nonrel["Ck"])))
     assert 0 < d < 1e-2  # weakly relativistic here
     assert np.allclose(np.asarray(out["Ck"])[:, 0, 0, 0, 0], np.asarray(Ck_0)[0, 0, 0, 0])
+
+
+@pytest.mark.parametrize("bad_inv_c2", [-1.0, -1e-6, float("nan"), float("inf"), float("-inf")])
+def test_invalid_inv_c2_raises_value_error(bad_inv_c2):
+    Nn, Nx = 4, 4
+    sy = _system(Nn, 1, 1, Nx)
+    Ck, F = _random_state(Nn, 1, 1, Nx, seed=11)
+    C_struct = jnp.asarray(Ck).reshape(1, 1, 1, Nn, 1, sy["nk"], 1)
+    alpha, u = jnp.array([0.4, 1.0, 1.0]), jnp.zeros(3)
+    q, m = jnp.array([-1.0]), jnp.ones(1)
+
+    with pytest.raises(ValueError, match="inv_c2"):
+        speed_apply(C_struct, 0, alpha, u, bad_inv_c2, Nn, 1, 1, 1)
+    with pytest.raises(ValueError, match="inv_c2"):
+        gamma_minus_one_apply(C_struct, alpha, u, bad_inv_c2, Nn, 1, 1, 1)
+    with pytest.raises(ValueError, match="inv_c2"):
+        relativistic_kinetic_energy(jnp.asarray(Ck), alpha, u, m, bad_inv_c2, Nn, 1, 1, 1)
+    with pytest.raises(ValueError, match="inv_c2"):
+        plasma_current(q, alpha, u, jnp.asarray(Ck), Nn, 1, 1, 1, inv_c2=bad_inv_c2)
+    with pytest.raises(ValueError, match="inv_c2"):
+        _rhs(sy, Ck, F, alpha, u, [-1.0], Nn, 1, 1, inv_c2=bad_inv_c2)
+    with pytest.raises(ValueError, match="inv_c2"):
+        simulation({"t_max": 0.01}, Nx=Nx, Nn=Nn, Ns=2, timesteps=2, dt=0.005,
+                   adaptive_time_step=False, inv_c2=bad_inv_c2)
+    with pytest.raises(ValueError, match="inv_c2"):
+        diagnostics({"Ck": jnp.asarray(Ck)[None], "Fk": jnp.asarray(F)[None], "alpha_s": alpha,
+                     "u_s": u, "Omega_cs": jnp.ones(1), "Lx": 5.0, "Nn": Nn, "Nm": 1, "Np": 1,
+                     "Ns": 1, "inv_c2": bad_inv_c2})
+
+
+def test_simulation_diagnostics_uses_relativistic_kinetic_energy():
+    Nn, Nx = 12, 4
+    alpha_e, u_drift = 0.5, 0.8
+    Ck_0 = jnp.zeros((2 * Nn, 1, Nx // 2 + 1, 1), dtype=jnp.complex128)
+    for s in range(2):
+        Ck_0 = Ck_0.at[s * Nn, 0, 0, 0].set(1.0 / alpha_e)
+        Ck_0 = Ck_0.at[s * Nn, 0, 1, 0].set(1e-2j * (1 - 2 * s))
+    parameters = {
+        "Ck_0": Ck_0,
+        "Fk_0": jnp.zeros((6, 1, Nx // 2 + 1, 1), dtype=jnp.complex128),
+        "qs": jnp.array([-1.0, 1.0]),
+        "alpha_s": jnp.array([alpha_e, 1.0, 1.0, alpha_e, 1.0, 1.0]),
+        "u_s": jnp.array([u_drift, 0.0, 0.0, -u_drift, 0.0, 0.0]),
+        "Omega_cs": jnp.array([1.0, 1.0]),
+        "mi_me": 1.0,
+        "nu": 0.0,
+        "t_max": 0.04,
+    }
+    rel = simulation(parameters, Nx=Nx, Nn=Nn, Ns=2, timesteps=3, dt=0.005,
+                     adaptive_time_step=False, inv_c2=1.0)
+    assert float(rel["inv_c2"]) == 1.0
+    masses = jnp.array([1.0, 1.0])
+    expected_species = jnp.stack([
+        relativistic_kinetic_energy(rel["Ck"][i], rel["alpha_s"], rel["u_s"], masses, 1.0, Nn, 1, 1, 2)
+        for i in range(len(rel["time"]))
+    ])
+    assert np.allclose(np.asarray(rel["kinetic_energy_species"]), np.asarray(expected_species), rtol=1e-13, atol=1e-14)
+    assert np.allclose(np.asarray(rel["kinetic_energy"]), np.sum(np.asarray(expected_species), axis=1),
+                       rtol=1e-13, atol=1e-14)
+    assert np.allclose(np.asarray(rel["total_energy"]),
+                       np.asarray(rel["kinetic_energy"]) + np.asarray(rel["EM_energy"]), rtol=1e-13, atol=1e-14)
+
+    # Compare against nonrelativistic diagnostics on the exact same relativistic state: must differ substantially.
+    nonrel_diag = {k: rel[k] for k in ("Ck", "Fk", "alpha_s", "u_s", "Omega_cs", "Lx", "Nn", "Nm", "Np", "Ns", "mi_me")}
+    diagnostics(nonrel_diag)
+    rel_ke = np.asarray(rel["kinetic_energy"])
+    nr_ke = np.asarray(nonrel_diag["kinetic_energy"]).real
+    assert np.all(rel_ke < nr_ke)
+    assert np.all((nr_ke - rel_ke) / nr_ke > 0.1)
+
+    # Verify inv_c2 == 0.0 stays bit-for-bit identical to default nonrelativistic simulation and diagnostics.
+    default_out = simulation(parameters, Nx=Nx, Nn=Nn, Ns=2, timesteps=3, dt=0.005, adaptive_time_step=False)
+    zero_out = simulation(parameters, Nx=Nx, Nn=Nn, Ns=2, timesteps=3, dt=0.005,
+                          adaptive_time_step=False, inv_c2=0.0)
+    for key in ("Ck", "Fk", "kinetic_energy_species", "kinetic_energy", "EM_energy", "total_energy"):
+        assert np.array_equal(np.asarray(default_out[key]), np.asarray(zero_out[key]))
+
+
+def test_relativistic_grad_matches_finite_differences():
+    Nn, Nx = 8, 4
+    alpha_e = 0.35
+
+    def sim_total_energy(u_drift):
+        Ck_0 = jnp.zeros((2 * Nn, 1, Nx // 2 + 1, 1), dtype=jnp.complex128)
+        Ck_0 = Ck_0.at[0, 0, 0, 0].set(1.0 / alpha_e)
+        Ck_0 = Ck_0.at[Nn, 0, 0, 0].set(1.0 / alpha_e)
+        Ck_0 = Ck_0.at[0, 0, 1, 0].set(1e-2j)
+        Ck_0 = Ck_0.at[Nn, 0, 1, 0].set(-1e-2j)
+        Fk_0 = jnp.zeros((6, 1, Nx // 2 + 1, 1), dtype=jnp.complex128).at[0, 0, 0, 0].set(0.15)
+        params = {
+            "Ck_0": Ck_0,
+            "Fk_0": Fk_0,
+            "qs": jnp.array([-1.0, 1.0]),
+            "alpha_s": jnp.array([alpha_e, 1.0, 1.0, alpha_e, 1.0, 1.0]),
+            "u_s": jnp.array([u_drift, 0.0, 0.0, -u_drift, 0.0, 0.0]),
+            "Omega_cs": jnp.array([1.0, 1.0]),
+            "mi_me": 1.0,
+            "nu": 0.0,
+            "t_max": 0.04,
+        }
+        out = simulation(params, Nx=Nx, Nn=Nn, Ns=2, timesteps=2, dt=0.01,
+                         adaptive_time_step=False, inv_c2=1.0)
+        return out["kinetic_energy"][-1]
+
+    u0 = 0.4
+    eps = 1e-6
+    g_ad = float(jax.grad(sim_total_energy)(u0))
+    g_fd = float((sim_total_energy(u0 + eps) - sim_total_energy(u0 - eps)) / (2.0 * eps))
+    assert np.isfinite(g_ad) and abs(g_fd) > 1e-2
+    assert abs(g_ad - g_fd) <= 1e-6 * abs(g_fd)
+
+    # Also verify differentiation with respect to inv_c2 through relativistic_kinetic_energy.
+    Ck_test = jnp.zeros((Nn, 1, Nx // 2 + 1, 1), dtype=jnp.complex128).at[0, 0, 0, 0].set(1.0 / alpha_e)
+    alpha = jnp.array([alpha_e, 1.0, 1.0])
+    u = jnp.array([u0, 0.0, 0.0])
+    m = jnp.ones(1)
+
+    def ke_of_ic2(ic2):
+        return relativistic_kinetic_energy(Ck_test, alpha, u, m, ic2, Nn, 1, 1, 1)[0]
+    g_ic2_ad = float(jax.grad(ke_of_ic2)(1.0))
+    g_ic2_fd = float((ke_of_ic2(1.0 + eps) - ke_of_ic2(1.0 - eps)) / (2.0 * eps))
+    assert np.isfinite(g_ic2_ad) and abs(g_ic2_fd) > 1e-3
+    assert abs(g_ic2_ad - g_ic2_fd) <= 1e-6 * abs(g_ic2_fd)
