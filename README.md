@@ -136,14 +136,6 @@ pip install -e .
 JAX will automatically select the available hardware (CPU or GPU). For GPU support you may need the
 appropriate CUDA-enabled version of `jaxlib`; consult the [JAX installation guide](https://docs.jax.dev/en/latest/installation.html).
 
-SPECTRAX enables float64 at import and runs one simulation on JAX's default device: one GPU when a CUDA `jaxlib` is installed, else the CPU with XLA's own threads. It does not use several devices or set a compilation cache.
-
-| Setting | Default | Change it when |
-| --- | --- | --- |
-| `JAX_PLATFORMS=cpu` | GPU when a CUDA `jaxlib` is installed | The GPU is busy, or a small case runs faster on CPU; time your case |
-| `XLA_PYTHON_CLIENT_PREALLOCATE=false` | JAX preallocates most GPU memory | Several processes share one GPU |
-| `JAX_COMPILATION_CACHE_DIR` | no persistent cache | You rerun the same configuration in new processes |
-
 ---
 
 ###  Usage
@@ -172,12 +164,6 @@ python example_script.py
 
 
 The `simulation` function returns a dictionary containing the evolved Hermite coefficients `Ck`, electromagnetic coefficients `Fk`, time array, the input parameters and diagnostic quantities.
-
-
-### Gradient-based optimization
-`simulation` is differentiable with `jax.grad`. `Examples/2D_Orszag_Tang_amplitude_optimization.py` changes 32 Fourier amplitudes of the Orszag–Tang flow and magnetic field at fixed initial energy, to maximize the energy moved from the fields to the plasma by t = 100. Each reverse-mode gradient costs about five forward solves for any number of controls, so it is 11x cheaper than central differences here. It agrees with them to 2e-7. L-BFGS raises the converted fraction from 0.9% to 15.7% in 39 gradients.
-
-<img src="docs/OT_optimization.png" width="100%">
 
 
 ###  Testing
