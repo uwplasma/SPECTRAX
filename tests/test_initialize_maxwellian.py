@@ -1,8 +1,9 @@
+from math import factorial
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from scipy.special import factorial
 
 from spectrax import compute_C_nmp
 
