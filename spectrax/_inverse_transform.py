@@ -1,45 +1,38 @@
 """Inverse Hermite–Fourier transform utilities.
 
 This module reconstructs the phase-space distribution function ``f(x, v)`` from
-Hermite–Fourier coefficients. The implementation is written for JAX and uses
-`orthax.hermite.hermval` to evaluate Hermite polynomials efficiently.
+Hermite–Fourier coefficients. It evaluates normalized Hermite functions by
+recurrence to avoid large intermediate polynomials and factorials.
 """
 
 import jax
 jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp
 from jax.numpy.fft import irfftn
-from jax.scipy.special import factorial
-from orthax.hermite import hermval
-from jax import jit, vmap
+from jax import jit, lax
 from functools import partial
 
 __all__ = ["inverse_HF_transform"]
 
-# Generate Hermite polynomial values for all orders from 0 to N-1
-def generate_Hermite_basis(N, x):
-    """Evaluate Hermite polynomials of orders ``0..N-1`` on a grid.
 
-    Parameters
-    ----------
-    N : int
-        Number of Hermite modes to evaluate.
-    x : jnp.ndarray
-        Points at which to evaluate the polynomials.
+def _hermite_functions(N, x):
+    """Return exp(-x²/2) H_n(x) / sqrt(2^n n!) for 0 <= n < N."""
+    # Keep half of the Gaussian inside the recurrence to bound the basis.
+    x = jnp.asarray(x, dtype=jnp.result_type(x, jnp.float64))
+    phi0 = jnp.exp(-0.5 * x * x)
 
-    Returns
-    -------
-    jnp.ndarray
-        Array of shape ``(N, *x.shape)`` containing ``H_n(x)`` for ``n=0..N-1``.
-    """
-    def compute_herm(n):
-        c = jnp.zeros((N,))
-        c = c.at[n].set(1.0)
-        return hermval(x, c)
-    return vmap(compute_herm)(jnp.arange(N))  # Shape: (N, *x.shape)
+    def step(carry, n):
+        prev, phi = carry
+        next_phi = jnp.sqrt(2 / (n + 1)) * x * phi - jnp.sqrt(n / (n + 1)) * prev
+        return (phi, next_phi), phi
+
+    initial = (jnp.zeros_like(phi0), phi0)
+    _, values = lax.scan(step, initial, jnp.arange(N))
+    return values
+
 
 @partial(jit, static_argnames=["Nn", "Nm", "Np"])
-def generate_Hermite_term(C, Herm_x, Herm_y, Herm_z, Nn, Nm, Np, xi_x, xi_y, xi_z):
+def _contract_hermite_functions(C, Herm_x, Herm_y, Herm_z, Nn, Nm, Np, xi_x, xi_y, xi_z):
     """Compute the inverse Hermite contribution via array contractions.
 
     This helper forms the weighted Hermite basis products and contracts them with
@@ -51,7 +44,7 @@ def generate_Hermite_term(C, Herm_x, Herm_y, Herm_z, Nn, Nm, Np, xi_x, xi_y, xi_
     C : jnp.ndarray
         Real-space Hermite coefficients after inverse FFT in space.
     Herm_x, Herm_y, Herm_z : jnp.ndarray
-        Precomputed Hermite polynomial values for each velocity-space axis.
+        Normalized Hermite functions from ``_hermite_functions`` for each velocity axis.
     Nn, Nm, Np : int
         Number of Hermite modes along the x/y/z velocity axes.
     xi_x, xi_y, xi_z : jnp.ndarray
@@ -71,8 +64,8 @@ def generate_Hermite_term(C, Herm_x, Herm_y, Herm_z, Nn, Nm, Np, xi_x, xi_y, xi_
     m = (index % (Nn * Nm)) // Nn
     n = index % Nn
 
-    # Gaussian factor is common to all Hermite modes; apply once after contraction.
-    gauss = jnp.exp(-(xi_x**2 + xi_y**2 + xi_z**2))
+    # The other half of the Gaussian and the common normalization apply once.
+    gauss = jnp.exp(-0.5 * (xi_x**2 + xi_y**2 + xi_z**2)) / jnp.pi**1.5
 
     # Gather Hermite basis values per (n, m, p) mode into arrays of shape:
     #   (N_modes, Nvy, Nvx, Nvz)
@@ -80,13 +73,7 @@ def generate_Hermite_term(C, Herm_x, Herm_y, Herm_z, Nn, Nm, Np, xi_x, xi_y, xi_
     Hy = Herm_y[m]
     Hz = Herm_z[p]
 
-    # Normalization for the 3D Hermite basis. Shape: (N_modes,).
-    norm = (
-        jnp.sqrt(jnp.pi**3)
-        * (2.0 ** ((n + m + p) / 2.0))
-        * jnp.sqrt(factorial(n) * factorial(m) * factorial(p))
-    )
-    basis = (Hx * Hy * Hz) / norm[:, None, None, None]
+    basis = Hx * Hy * Hz
 
     # Contract over Hermite modes:
     #   C:     (Nt, N_modes, Ny, Nx, Nz)
@@ -119,9 +106,9 @@ def inverse_HF_transform(Ck, Nn, Nm, Np, Nx, Ny, Nz, xi_x, xi_y, xi_z):
     C = irfftn(Ck, s=(Nz, Ny, Nx), axes=(-1, -3, -2), norm="forward")  # same convention as the solver
 
     # Precompute Hermite functions up to desired order
-    Herm_x = generate_Hermite_basis(Nn, xi_x)  # (Nn, Nvy, Nvx, Nvz)
-    Herm_y = generate_Hermite_basis(Nm, xi_y)  # (Nm, Nvy, Nvx, Nvz)
-    Herm_z = generate_Hermite_basis(Np, xi_z)  # (Np, Nvy, Nvx, Nvz)
+    Herm_x = _hermite_functions(Nn, xi_x)  # (Nn, Nvy, Nvx, Nvz)
+    Herm_y = _hermite_functions(Nm, xi_y)  # (Nm, Nvy, Nvx, Nvz)
+    Herm_z = _hermite_functions(Np, xi_z)  # (Np, Nvy, Nvx, Nvz)
 
-    f = generate_Hermite_term(C, Herm_x, Herm_y, Herm_z, Nn, Nm, Np, xi_x, xi_y, xi_z)
+    f = _contract_hermite_functions(C, Herm_x, Herm_y, Herm_z, Nn, Nm, Np, xi_x, xi_y, xi_z)
     return f
