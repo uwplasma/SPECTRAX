@@ -1,3 +1,5 @@
+import math
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -29,3 +31,25 @@ def test_inverse_transform_moments_match_the_solver_convention(Nx, Ny, Nz):
         np.testing.assert_allclose(moment(xi_y), grid(0, 1, 0) / np.sqrt(2), atol=1e-12)
     if Nz > 1:
         np.testing.assert_allclose(moment(xi_z), grid(0, 0, 1) / np.sqrt(2), atol=1e-12)
+
+
+def test_high_order_inverse_transform():
+    """A single high Hermite mode has a finite, nonzero value even when n! overflows."""
+    orders = (172, 254, 255)
+    Nn = max(orders) + 1
+    Ck = np.zeros((len(orders), Nn, 1, 1, 1), dtype=complex)
+    Ck[np.arange(len(orders)), orders, 0, 0, 0] = 1.0
+    points = (0, 1, 10)
+    x = np.asarray(points, dtype=float)[None, :, None]
+    f = inverse_HF_transform(Ck, Nn, 1, 1, 1, 1, 1, x, 0 * x, 0 * x)
+
+    def reference(n, xi):
+        # Use exact integers for the numerator and denominator before division.
+        prev, h = 0, 1
+        for j in range(n):
+            prev, h = h, 2 * xi * h - 2 * j * prev
+        ratio = h * h / (2**n * math.factorial(n))
+        return (1 if h >= 0 else -1) * math.sqrt(ratio) * math.exp(-xi**2) / math.pi**1.5
+
+    expected = [[reference(n, xi) for xi in points] for n in orders]
+    np.testing.assert_allclose(f[:, 0, 0, 0, 0, :, 0], expected, rtol=1e-12, atol=0)
